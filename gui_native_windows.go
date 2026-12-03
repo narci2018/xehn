@@ -84,7 +84,12 @@ type natModel struct {
 	vpnScroll    int  // vpnregion popup scroll (rows)
 	regionScroll int  // Psiphon region popup scroll (rows)
 	vpnProbeBusy bool // latency probe for the cached pool is in flight
-	vpnMeasured  bool // the current pool already carries measured latency
+	// exitView selects what the Mode page shows: "" is the WARP/subscription
+	// view, "psiphon" and "vpngate" are the two exit management modules.
+	exitView string
+	// exitBusy is true while an exit module latency test runs off-thread.
+	exitBusy    bool
+	vpnMeasured bool // the current pool already carries measured latency
 	// Progress for the manual test, drawn under the picker header.
 	vpnProbeDone  int
 	vpnProbeTotal int
@@ -1393,7 +1398,7 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 	}
 	forced := len(force) > 0 && force[0]
 	nodes, at := loadVPNGateCache()
-	stale := forced || len(nodes) == 0 || time.Since(at) >= vpnGateCacheTTL
+	stale := forced || len(nodes) == 0 || time.Since(at) >= u.m.set.vpnGateCacheTTL()
 	if len(nodes) > 0 {
 		u.m.vpnNodes = nodes
 		u.m.vpnCountries = vpnGateCountries(nodes)
@@ -2023,6 +2028,20 @@ func (u *natUI) action(id string) {
 	case id == "subrefresh":
 		m.dropOpen = ""
 		u.refreshSubscriptions()
+	case strings.HasPrefix(id, "exitview:"):
+		u.exitSetView(strings.TrimPrefix(id, "exitview:"))
+	case id == "exit:vpnsrc":
+		u.exitEditVPNSources()
+	case id == "exit:vpnpolicy":
+		u.exitEditVPNPolicy()
+	case id == "exit:vpnlat":
+		u.exitVPNLatency()
+	case id == "exit:psisrc":
+		u.exitEditPsiphonSource()
+	case id == "exit:psipolicy":
+		u.exitEditPsiphonPolicy()
+	case id == "exit:psilat":
+		u.exitPsiphonLatency()
 	case strings.HasPrefix(id, "connmode:"):
 		mode := strings.TrimPrefix(id, "connmode:")
 		m.dropOpen = ""

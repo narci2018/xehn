@@ -282,7 +282,7 @@ func repairSubscriptionOnce(ctx context.Context, opts options, logf func(string)
 // session may exit through, ordered by this client's own measurements.
 func subscriptionRelayCandidates(opts options) ([]vpnGateNode, error) {
 	nodes, at := loadVPNGateCache()
-	if len(nodes) == 0 || time.Since(at) > vpnGateCacheTTL {
+	if len(nodes) == 0 || time.Since(at) > loadSettings().vpnGateCacheTTL() {
 		// A stale/empty pool is still worth trying: the picker may have just
 		// measured it, and failing here would strand a working session.
 		if len(nodes) == 0 {

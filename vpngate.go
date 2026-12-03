@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -677,36 +678,51 @@ func saveVPNGateUnderlay(endpoint string) {
 // to it. force skips the cache entirely — a retry after every relay failed must
 // not re-pick the same stale nodes.
 func vpnGateNodesFor(ctx context.Context, results []cachedEndpoint, run protoRun, force bool) ([]vpnGateNode, error) {
+	// The module settings decide how long the cache stays fresh and which
+	// fetch channels run in which order; zero values keep the shipped
+	// behaviour (3-hour TTL, direct then WARP then cache).
+	cfg := loadSettings()
 	nodes, at := loadVPNGateCache()
-	if !force && len(nodes) > 0 && time.Since(at) < vpnGateCacheTTL {
+	if !force && len(nodes) > 0 && time.Since(at) < cfg.vpnGateCacheTTL() {
 		return nodes, nil
 	}
 	var fresh []vpnGateNode
 	var err error
-	raw, derr := fetchVPNGateDirect(ctx)
-	if derr == nil {
-		fresh = parseVPNGateCSV(raw)
+	for _, step := range cfg.exitFetchOrder() {
 		if len(fresh) > 0 {
-			// Classify before the latency probe so the connect ordering knows
-			// which relays are residential. Enrichment failure is non-fatal.
-			enrichCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			_, _ = enrichVPNGateClasses(enrichCtx, &http.Client{Timeout: 15 * time.Second}, fresh)
-			cancel()
-		} else {
-			derr = fmt.Errorf("VPN Gate 节点列表为空")
+			break
 		}
-	}
-	if len(fresh) == 0 {
-		err = derr
-		if len(results) > 0 {
-			stageMsg("VPN Gate 直连不可用，经 WARP 底座获取节点列表…")
-			var wn []vpnGateNode
-			wn, werr := fetchVPNGateNodesViaWARP(ctx, results, run, loadVPNGateUnderlay())
-			if werr == nil && len(wn) > 0 {
-				fresh = wn
-			} else if werr != nil {
-				err = werr
+		switch step {
+		case "direct":
+			raw, derr := fetchVPNGateDirect(ctx)
+			if derr == nil {
+				fresh = parseVPNGateCSV(raw)
+				if len(fresh) > 0 {
+					// Classify before the latency probe so the connect ordering knows
+					// which relays are residential. Enrichment failure is non-fatal.
+					enrichCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+					_, _ = enrichVPNGateClasses(enrichCtx, &http.Client{Timeout: 15 * time.Second}, fresh)
+					cancel()
+				} else {
+					derr = fmt.Errorf("VPN Gate 节点列表为空")
+				}
 			}
+			if derr != nil {
+				err = derr
+			}
+		case "warp":
+			if len(results) > 0 {
+				stageMsg("VPN Gate 直连不可用，经 WARP 底座获取节点列表…")
+				wn, werr := fetchVPNGateNodesViaWARP(ctx, results, run, loadVPNGateUnderlay())
+				if werr == nil && len(wn) > 0 {
+					fresh = wn
+				} else if werr != nil {
+					err = werr
+				}
+			}
+		case "cache":
+			// Serving the stale cache is the fallback below; the step only
+			// documents that the user allows it in this position.
 		}
 	}
 	if len(fresh) == 0 {
@@ -723,18 +739,20 @@ func vpnGateNodesFor(ctx context.Context, results []cachedEndpoint, run protoRun
 	return fresh, nil
 }
 
-// fetchVPNGateDirect is the ordinary HTTPS fetch. It is tried first because it
-// is cheap when the network allows it; the WARP fallback exists for networks
-// that block the API outright (mainland China is the normal case here).
-func fetchVPNGateDirect(ctx context.Context) ([]byte, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, vpnGateFetchTimeout)
+// fetchVPNGateSource performs one HTTPS GET of one configured source URL
+// with the given client (nil means http.DefaultClient) and timeout.
+func fetchVPNGateSource(ctx context.Context, client *http.Client, url string, timeout time.Duration) ([]byte, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, vpnGateAPIURL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "xehn/"+shortVersion())
-	resp, err := http.DefaultClient.Do(req)
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -745,28 +763,40 @@ func fetchVPNGateDirect(ctx context.Context) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }
 
+// fetchVPNGateFromSources tries the enabled exit sources in the user's
+// order with the given client and returns the first body that answers. With
+// no sources configured this is exactly the old behaviour: one attempt
+// against the official API URL.
+func fetchVPNGateFromSources(ctx context.Context, client *http.Client) ([]byte, error) {
+	cfg := loadSettings()
+	var lastErr error
+	for _, src := range cfg.enabledExitSources() {
+		raw, err := fetchVPNGateSource(ctx, client, src.URL, cfg.vpnGateFetchTimeout())
+		if err == nil {
+			return raw, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("VPN Gate: no enabled source")
+	}
+	return nil, lastErr
+}
+
+// fetchVPNGateDirect is the ordinary HTTPS fetch. It is tried first because it
+// is cheap when the network allows it; the WARP fallback exists for networks
+// that block the API outright (mainland China is the normal case here).
+func fetchVPNGateDirect(ctx context.Context) ([]byte, error) {
+	return fetchVPNGateFromSources(ctx, nil)
+}
+
 // fetchVPNGateViaProxy asks the API through the running core's mixed port. The
 // GUI uses it to refresh the country list once a session exists: on networks
 // that block vpngate.net directly, the just-verified tunnel is already the
 // working route and no in-process netstack has to be built.
 func fetchVPNGateViaProxy(ctx context.Context, mixedPort int) ([]byte, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, vpnGateFetchTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, vpnGateAPIURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "xehn/"+shortVersion())
-	client := vpnGateProxyClient(mixedPort, vpnGateFetchTimeout)
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("VPN Gate API: HTTP %d", resp.StatusCode)
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	client := vpnGateProxyClient(mixedPort, loadSettings().vpnGateFetchTimeout())
+	return fetchVPNGateFromSources(ctx, client)
 }
 
 // vpnGateProxyClient routes requests through the running core's mixed port; it
@@ -894,27 +924,53 @@ func orderVPNGateEndpoints(results []cachedEndpoint, prefer string) []cachedEndp
 	return ordered
 }
 
+// vpnGatePrimarySourceParts splits the first enabled exit source into the
+// host, port and path the raw over-stack request needs. The default source
+// yields exactly vpnGateHost and /api/iphone/; a mirror source on a
+// non-standard port or path is honoured the same way.
+func vpnGatePrimarySourceParts() (host, port, path string) {
+	host, port, path = vpnGateHost, "443", "/api/iphone/"
+	srcs := loadSettings().enabledExitSources()
+	if len(srcs) == 0 {
+		return host, port, path
+	}
+	u, err := url.Parse(srcs[0].URL)
+	if err != nil || u.Hostname() == "" {
+		return host, port, path
+	}
+	host = u.Hostname()
+	if p := u.Port(); p != "" {
+		port = p
+	}
+	if u.Path != "" {
+		path = u.Path
+	}
+	return host, port, path
+}
+
 // fetchVPNGateOverStack performs one HTTPS round-trip through the tunnel's
-// gVisor stack. The URL is fixed, so the request is written directly instead of
-// plumbing a netstack dialer through net/http.
+// gVisor stack. The request is written directly instead of plumbing a
+// netstack dialer through net/http; its target is the first enabled exit
+// source (the official API unless the user configured another).
 func fetchVPNGateOverStack(ctx context.Context, t tunnel) ([]byte, error) {
 	stack := t.stack()
 	if stack == nil || stack.tnet == nil {
 		return nil, fmt.Errorf("tunnel has no netstack")
 	}
+	host, port, path := vpnGatePrimarySourceParts()
 	dctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	conn, err := stack.tnet.DialContext(dctx, "tcp", net.JoinHostPort(vpnGateHost, "443"))
+	conn, err := stack.tnet.DialContext(dctx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	tlsConn := tls.Client(conn, &tls.Config{ServerName: vpnGateHost, MinVersion: tls.VersionTLS12})
+	tlsConn := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
 	deadline, ok := dctx.Deadline()
 	if ok {
 		_ = tlsConn.SetDeadline(deadline)
 	}
-	req := "GET /api/iphone/ HTTP/1.1\r\nHost: " + vpnGateHost +
+	req := "GET " + path + " HTTP/1.1\r\nHost: " + host +
 		"\r\nUser-Agent: xehn/" + shortVersion() +
 		"\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
 	if _, err := io.WriteString(tlsConn, req); err != nil {
@@ -937,6 +993,8 @@ func fetchVPNGateOverStack(ctx context.Context, t tunnel) ([]byte, error) {
 // silently shift every later column under a naive SplitN, moving a valid node
 // into the profile field or dropping it entirely.
 func parseVPNGateCSV(raw []byte) []vpnGateNode {
+	// The pool cap is a module setting; zero in the file keeps vpnGateMaxNodes.
+	maxNodes := loadSettings().vpnGateMaxNodes()
 	var clean strings.Builder
 	for _, line := range strings.Split(string(raw), "\n") {
 		t := strings.TrimSpace(line)
@@ -1015,7 +1073,7 @@ func parseVPNGateCSV(raw []byte) []vpnGateNode {
 			Class:        class,
 			Profile:      string(prof),
 		})
-		if len(out) >= vpnGateMaxNodes {
+		if len(out) >= maxNodes {
 			break
 		}
 	}
@@ -1213,7 +1271,7 @@ func vpnGateCandidates(ctx context.Context, nodes []vpnGateNode, region, pin str
 		if retry := nodesInCountry(valid, targetCC); len(retry) > 0 {
 			sortVPNGateNodesByLatency(retry)
 			stageMsg(fmt.Sprintf("所选地区（%s）的节点都在 %s 内失败过，仍优先重试该地区",
-				targetCC, vpnGateFailTTL))
+				targetCC, loadSettings().vpnGateFailCooldown()))
 			ordered = append(retry, ordered...)
 		}
 	}
@@ -1232,7 +1290,7 @@ func vpnGateCandidates(ctx context.Context, nodes []vpnGateNode, region, pin str
 		}
 		if !found {
 			ordered = append([]vpnGateNode{*pinNode}, ordered...)
-			stageMsg(fmt.Sprintf("固定节点 %s 在 %s 内失败过，仍按你的固定选择优先尝试", pinNode.id(), vpnGateFailTTL))
+			stageMsg(fmt.Sprintf("固定节点 %s 在 %s 内失败过，仍按你的固定选择优先尝试", pinNode.id(), loadSettings().vpnGateFailCooldown()))
 		}
 	}
 	if max > 0 && len(ordered) > max {
@@ -1310,7 +1368,8 @@ func saveVPNGateFailuresLocked(m map[string]time.Time) {
 	_ = os.WriteFile(p, raw, 0o600)
 }
 
-// markVPNGateFailed remembers one relay failure for vpnGateFailTTL.
+// markVPNGateFailed remembers one relay failure for the configured
+// cooldown (vpnGateFailTTL unless the module settings override it).
 func markVPNGateFailed(id string) {
 	if id == "" {
 		return
@@ -1319,8 +1378,9 @@ func markVPNGateFailed(id string) {
 	defer vpnGateFailMu.Unlock()
 	m := loadVPNGateFailuresLocked()
 	now := time.Now()
+	cooldown := loadSettings().vpnGateFailCooldown()
 	for k, at := range m {
-		if now.Sub(at) >= vpnGateFailTTL {
+		if now.Sub(at) >= cooldown {
 			delete(m, k)
 		}
 	}
@@ -1343,7 +1403,8 @@ func clearVPNGateFailure(id string) {
 	saveVPNGateFailuresLocked(m)
 }
 
-// freshVPNGateNodes drops relays that failed within vpnGateFailTTL. If every
+// freshVPNGateNodes drops relays that failed within the configured failure
+// cooldown (vpnGateFailTTL by default). If every
 // candidate is in that window the memory is cleared and the full list returned:
 // a retry must never end up with zero candidates.
 func freshVPNGateNodes(nodes []vpnGateNode) []vpnGateNode {
@@ -1357,10 +1418,11 @@ func freshVPNGateNodes(nodes []vpnGateNode) []vpnGateNode {
 		return nodes
 	}
 	now := time.Now()
+	cooldown := loadSettings().vpnGateFailCooldown()
 	fresh := make([]vpnGateNode, 0, len(nodes))
 	skipped := 0
 	for _, n := range nodes {
-		if at, ok := failed[n.id()]; ok && now.Sub(at) < vpnGateFailTTL {
+		if at, ok := failed[n.id()]; ok && now.Sub(at) < cooldown {
 			skipped++
 			continue
 		}
@@ -1370,7 +1432,7 @@ func freshVPNGateNodes(nodes []vpnGateNode) []vpnGateNode {
 		return nodes
 	}
 	if len(fresh) == 0 {
-		stageMsg(fmt.Sprintf("全部 %d 个出口候选都在 %s 内失败过，清空失败记忆后重试", len(nodes), vpnGateFailTTL))
+		stageMsg(fmt.Sprintf("全部 %d 个出口候选都在 %s 内失败过，清空失败记忆后重试", len(nodes), cooldown))
 		saveVPNGateFailuresLocked(map[string]time.Time{})
 		return nodes
 	}
@@ -1784,4 +1846,135 @@ func fetchVPNGateViaSubscription(ctx context.Context, proxies []ProxySpec, activ
 		return nil
 	})
 	return out, err
+}
+
+// ---- exit module: measured latency memory and batch light test ----
+
+const vpnGateLatencyName = "vpngate-latency.json"
+
+// vpnGateLatencyEntry is one locally measured TCP round trip for a relay.
+// MS == 0 means "measured, did not answer", which the module page shows as
+// unreachable; a missing entry means "never measured". Neither is the API's
+// self-reported PingMS, and the two are never merged into one number.
+type vpnGateLatencyEntry struct {
+	MS int64     `json:"ms"`
+	At time.Time `json:"at"`
+}
+
+type vpnGateLatencyFile struct {
+	Entries map[string]vpnGateLatencyEntry `json:"entries"`
+}
+
+func vpnGateLatencyPath() (string, error) {
+	d, err := appDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(d, vpnGateLatencyName), nil
+}
+
+// loadVPNGateLatencies reads the measured-latency memory; nil when absent
+// or corrupt, which callers read as "nothing measured yet".
+func loadVPNGateLatencies() map[string]vpnGateLatencyEntry {
+	p, err := vpnGateLatencyPath()
+	if err != nil {
+		return nil
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	var f vpnGateLatencyFile
+	if json.Unmarshal(raw, &f) != nil {
+		return nil
+	}
+	return f.Entries
+}
+
+func saveVPNGateLatencies(m map[string]vpnGateLatencyEntry) {
+	p, err := vpnGateLatencyPath()
+	if err != nil {
+		return
+	}
+	raw, err := json.MarshalIndent(vpnGateLatencyFile{Entries: m}, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(p, raw, 0o600)
+}
+
+// mergeVPNGateLatencies returns a copy of nodes with each relay's measured
+// latency attached as LatencyMS. Nodes without an entry keep LatencyMS 0,
+// and PingMS is never touched: the API value and the local measurement stay
+// separate columns.
+func mergeVPNGateLatencies(nodes []vpnGateNode, m map[string]vpnGateLatencyEntry) []vpnGateNode {
+	out := append([]vpnGateNode(nil), nodes...)
+	for i := range out {
+		if e, ok := m[out[i].id()]; ok && e.MS > 0 {
+			out[i].LatencyMS = e.MS
+		}
+	}
+	return out
+}
+
+// vpnGateLatencyResult is one node's light-test outcome.
+type vpnGateLatencyResult struct {
+	ID string
+	MS int64
+	OK bool
+}
+
+// sortVPNGateLatencyResults orders results the way the module page lists
+// them: reachable first by measured round trip, then unreachable by id.
+func sortVPNGateLatencyResults(rs []vpnGateLatencyResult) {
+	sort.SliceStable(rs, func(i, j int) bool {
+		a, b := rs[i], rs[j]
+		if a.OK != b.OK {
+			return a.OK
+		}
+		if a.OK && a.MS != b.MS {
+			return a.MS < b.MS
+		}
+		return a.ID < b.ID
+	})
+}
+
+// measureVPNGateLatencies is the module page's batch light test: one TCP
+// dial per TCP-profiled node over the host's own route (the existing
+// probeVPNGateLatency), recorded into the latency memory. It proves only
+// that the relay's port answers; the OpenVPN handshake probe
+// (probe_openvpn.go) remains the admission test before a connect. Results
+// are returned sorted, reachable first.
+func measureVPNGateLatencies(ctx context.Context, nodes []vpnGateNode) []vpnGateLatencyResult {
+	cp := append([]vpnGateNode(nil), nodes...)
+	measureVPNGateLatency(ctx, cp)
+	entries := loadVPNGateLatencies()
+	if entries == nil {
+		entries = map[string]vpnGateLatencyEntry{}
+	}
+	now := time.Now()
+	var out []vpnGateLatencyResult
+	for _, n := range cp {
+		if n.Proto != "tcp" {
+			continue
+		}
+		r := vpnGateLatencyResult{ID: n.id(), MS: n.LatencyMS, OK: n.LatencyMS > 0}
+		entries[r.ID] = vpnGateLatencyEntry{MS: r.MS, At: now}
+		out = append(out, r)
+	}
+	if len(out) > 0 {
+		saveVPNGateLatencies(entries)
+	}
+	sortVPNGateLatencyResults(out)
+	return out
+}
+
+// filterVPNGateByRegion narrows a pool to one ISO alpha-2 country for the
+// module page's list and test scope; an empty filter returns the pool as is.
+func filterVPNGateByRegion(nodes []vpnGateNode, region string) []vpnGateNode {
+	region = strings.ToUpper(strings.TrimSpace(region))
+	if region == "" {
+		return nodes
+	}
+	return nodesInCountry(nodes, region)
 }

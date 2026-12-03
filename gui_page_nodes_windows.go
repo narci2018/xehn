@@ -25,6 +25,16 @@ func (u *natUI) paintNodes(c *walk.Canvas) {
 
 	u.paintModeTopBar(c, x, w, sub)
 
+	// The exit-module switch row sits between the head bar and the cards:
+	// WARP/subscription stays the default view, Psiphon and VPNGate open
+	// their management modules in the same body area.
+	u.paintExitTabs(c, x, y, w)
+	if u.m.exitView == "psiphon" || u.m.exitView == "vpngate" {
+		u.paintExitModule(c, x, y+40, w)
+		return
+	}
+	y += 40
+
 	gap := 16.0
 	lw := (w - gap) * 0.52
 	rw := w - gap - lw
@@ -642,7 +652,9 @@ func (u *natUI) subTableRow(c *walk.Canvas, x, y, w, h float64, p ProxySpec) {
 func (u *natUI) modeConnAnchor() (x, y, w, h float64) {
 	cx, cw := u.contentX(), u.contentW()
 	lw := (cw - 16) * 0.52
-	return cx + 16, shellBodyY + 34, lw - 32, 56
+	// +40 matches the exit-module switch row paintNodes inserts above the
+	// connection-mode card.
+	return cx + 16, shellBodyY + 40 + 34, lw - 32, 56
 }
 
 func (u *natUI) modeAddAnchor() (x, y, w, h float64) {

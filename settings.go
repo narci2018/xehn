@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/xhwarp/warp-client/internal/core"
 )
@@ -184,12 +185,76 @@ type clientSettings struct {
 	// first and they survive a rescan.
 	Starred []string `json:"starred"`
 
+	// ExitModules holds the Mode page management settings for the two stacked
+	// exits (Psiphon and VPN Gate): where their node/region data is fetched
+	// from, how fetching behaves, and how latency tests run. Every zero value
+	// means "the behaviour this client shipped with", so a settings.json from
+	// before this field existed loads and behaves exactly as before.
+	ExitModules exitModulesSettings `json:"exit_modules"`
+
 	// Pre-capture-mode fields: read once to migrate an old settings.json, then
 	// cleared by normalize so they are never written again. Pointers keep
 	// "absent" distinguishable from an explicit false.
 	Tun         *bool `json:"tun,omitempty"`
 	SystemProxy *bool `json:"system_proxy,omitempty"`
 	IPv6        *bool `json:"ipv6,omitempty"`
+}
+
+// exitSource is one fetch source for an exit module's node data. For
+// VPNGate, URL is an API endpoint returning the public CSV list. Disabled
+// sources stay in the file (the user may re-enable them) but are never
+// fetched.
+type exitSource struct {
+	Name    string `json:"name"`
+	URL     string `json:"url"`
+	Enabled bool   `json:"enabled"`
+}
+
+// vpnGateExitSettings is the VPNGate module's fetch strategy. Zero values
+// keep the shipped defaults: the single official API source, a 3-hour cache
+// (vpnGateCacheTTL), a 6-second fetch timeout (vpnGateFetchTimeout), the
+// direct then WARP then cache order, the vpnGateMaxNodes pool cap and the
+// 10-minute failure cooldown (vpnGateFailTTL).
+type vpnGateExitSettings struct {
+	Sources             []exitSource `json:"sources,omitempty"`
+	CacheTTLMinutes     int          `json:"cache_ttl_minutes,omitempty"`
+	FetchTimeoutSeconds int          `json:"fetch_timeout_seconds,omitempty"`
+	// FetchOrder lists the fetch channels to try, in order: "direct",
+	// "warp" and "cache" (serve the on-disk list even when stale).
+	FetchOrder []string `json:"fetch_order,omitempty"`
+	MaxNodes   int      `json:"max_nodes,omitempty"`
+	// RegionFilter is an ISO alpha-2 hint for the module page's list and
+	// latency-test scope. It does not filter the connect pool: a connect
+	// still follows OpenVPNRegion / OpenVPNNode through vpnGateCandidates.
+	RegionFilter        string `json:"region_filter,omitempty"`
+	FailCooldownMinutes int    `json:"fail_cooldown_minutes,omitempty"`
+}
+
+// psiphonExitSettings is the Psiphon module's strategy. Psiphon has no node
+// list xehn can fetch (server discovery belongs to psiphon.exe and its
+// official client.config), so the managed "source" is where that config
+// comes from, and latency is measured per region, never per node.
+type psiphonExitSettings struct {
+	// ConfigSource: "auto" (the historical resolution: PSIPHON_CONFIG env,
+	// then the core dir), "core" (force the core dir file; the spellings
+	// "embedded" and "external" are accepted and mean the same), or "custom"
+	// (ConfigPath). Empty means "auto".
+	ConfigSource string `json:"config_source,omitempty"`
+	ConfigPath   string `json:"config_path,omitempty"`
+	// RegionPolicy: "auto" (PsiphonRegion or Psiphon's own choice), "fixed"
+	// (only PsiphonRegion) or "best" (lowest measured region latency wins).
+	RegionPolicy string `json:"region_policy,omitempty"`
+	// TunnelTimeoutSeconds bounds one region latency probe's tunnel wait;
+	// zero keeps the probe's own default.
+	TunnelTimeoutSeconds int `json:"tunnel_timeout_seconds,omitempty"`
+	// MaxRestarts caps the watchdog's sidecar restarts; zero keeps the
+	// health loop's shipped behaviour.
+	MaxRestarts int `json:"max_restarts,omitempty"`
+}
+
+type exitModulesSettings struct {
+	VPNGate vpnGateExitSettings `json:"vpngate"`
+	Psiphon psiphonExitSettings `json:"psiphon"`
 }
 
 const settingsName = "settings.json"
@@ -467,6 +532,7 @@ func (s *clientSettings) normalize() {
 		s.OpenVPNRegion = ""
 	}
 	s.OpenVPNNode = strings.TrimSpace(s.OpenVPNNode)
+	s.normalizeExitModules()
 	// The control code is compared against a hand-written list, so it is kept
 	// in one spelling: upper case, four-character groups, nothing else.
 	if s.ControlCode != "" {
@@ -479,6 +545,155 @@ func (s *clientSettings) normalize() {
 		}
 	}
 	s.Starred = out
+}
+
+// normalizeExitModules clamps the exit-module settings to the spellings and
+// ranges the fetch and probe code understands. It never invents data: an
+// empty source list stays empty, which the fetch code reads as "the single
+// official source", and zero numbers stay zero ("shipped default").
+func (s *clientSettings) normalizeExitModules() {
+	em := &s.ExitModules
+
+	seen := make(map[string]bool, len(em.VPNGate.Sources))
+	srcs := em.VPNGate.Sources[:0]
+	for _, src := range em.VPNGate.Sources {
+		src.Name = strings.TrimSpace(src.Name)
+		src.URL = strings.TrimSpace(src.URL)
+		if src.URL == "" || seen[src.URL] {
+			continue
+		}
+		seen[src.URL] = true
+		if src.Name == "" {
+			src.Name = subNameFromURL(src.URL)
+		}
+		srcs = append(srcs, src)
+		if len(srcs) >= 8 {
+			break
+		}
+	}
+	em.VPNGate.Sources = srcs
+	em.VPNGate.CacheTTLMinutes = clampInt(em.VPNGate.CacheTTLMinutes, 0, 7*24*60)
+	em.VPNGate.FetchTimeoutSeconds = clampInt(em.VPNGate.FetchTimeoutSeconds, 0, 120)
+	order := em.VPNGate.FetchOrder[:0]
+	seenStep := make(map[string]bool, len(em.VPNGate.FetchOrder))
+	for _, step := range em.VPNGate.FetchOrder {
+		step = strings.ToLower(strings.TrimSpace(step))
+		switch step {
+		case "direct", "warp", "cache":
+			if !seenStep[step] {
+				seenStep[step] = true
+				order = append(order, step)
+			}
+		}
+	}
+	em.VPNGate.FetchOrder = order
+	em.VPNGate.MaxNodes = clampInt(em.VPNGate.MaxNodes, 0, 2000)
+	em.VPNGate.RegionFilter = strings.ToUpper(strings.TrimSpace(em.VPNGate.RegionFilter))
+	if len(em.VPNGate.RegionFilter) != 2 {
+		em.VPNGate.RegionFilter = ""
+	}
+	em.VPNGate.FailCooldownMinutes = clampInt(em.VPNGate.FailCooldownMinutes, 0, 24*60)
+
+	switch strings.ToLower(strings.TrimSpace(em.Psiphon.ConfigSource)) {
+	case "", "auto":
+		em.Psiphon.ConfigSource = "auto"
+	case "core", "embedded", "external":
+		// "embedded" (the config shipped inside the package's core dir) and
+		// "external" (a file placed in that same dir) are the same location.
+		em.Psiphon.ConfigSource = "core"
+	case "custom":
+		em.Psiphon.ConfigSource = "custom"
+	default:
+		em.Psiphon.ConfigSource = "auto"
+	}
+	em.Psiphon.ConfigPath = strings.TrimSpace(em.Psiphon.ConfigPath)
+	if em.Psiphon.ConfigSource == "custom" && em.Psiphon.ConfigPath == "" {
+		// A custom source with no path names nothing; fall back to auto
+		// instead of failing every Psiphon start on a missing file.
+		em.Psiphon.ConfigSource = "auto"
+	}
+	switch strings.ToLower(strings.TrimSpace(em.Psiphon.RegionPolicy)) {
+	case "", "auto":
+		em.Psiphon.RegionPolicy = "auto"
+	case "fixed", "best":
+		em.Psiphon.RegionPolicy = strings.ToLower(strings.TrimSpace(em.Psiphon.RegionPolicy))
+	default:
+		em.Psiphon.RegionPolicy = "auto"
+	}
+	em.Psiphon.TunnelTimeoutSeconds = clampInt(em.Psiphon.TunnelTimeoutSeconds, 0, 600)
+	em.Psiphon.MaxRestarts = clampInt(em.Psiphon.MaxRestarts, 0, 20)
+}
+
+// clampInt bounds v to [lo, hi]; a value already inside passes through.
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// enabledExitSources returns the VPNGate sources a fetch may use, in the
+// user's order. No configured (or no enabled) source means the shipped
+// behaviour: the single official API endpoint.
+func (s clientSettings) enabledExitSources() []exitSource {
+	var out []exitSource
+	for _, src := range s.ExitModules.VPNGate.Sources {
+		if src.Enabled && src.URL != "" {
+			out = append(out, src)
+		}
+	}
+	if len(out) == 0 {
+		return []exitSource{{Name: "official", URL: vpnGateAPIURL, Enabled: true}}
+	}
+	return out
+}
+
+// exitFetchOrder returns the configured fetch channel order, or the shipped
+// direct then WARP then cache order when none is configured.
+func (s clientSettings) exitFetchOrder() []string {
+	if len(s.ExitModules.VPNGate.FetchOrder) > 0 {
+		return append([]string(nil), s.ExitModules.VPNGate.FetchOrder...)
+	}
+	return []string{"direct", "warp", "cache"}
+}
+
+// vpnGateCacheTTL resolves the module's cache lifetime: the configured
+// minutes when set, otherwise vpnGateCacheTTL.
+func (s clientSettings) vpnGateCacheTTL() time.Duration {
+	if s.ExitModules.VPNGate.CacheTTLMinutes > 0 {
+		return time.Duration(s.ExitModules.VPNGate.CacheTTLMinutes) * time.Minute
+	}
+	return vpnGateCacheTTL
+}
+
+// vpnGateFetchTimeout resolves one source fetch's bound: the configured
+// seconds when set, otherwise vpnGateFetchTimeout.
+func (s clientSettings) vpnGateFetchTimeout() time.Duration {
+	if s.ExitModules.VPNGate.FetchTimeoutSeconds > 0 {
+		return time.Duration(s.ExitModules.VPNGate.FetchTimeoutSeconds) * time.Second
+	}
+	return vpnGateFetchTimeout
+}
+
+// vpnGateMaxNodes resolves the cached pool cap: the configured value when
+// set, otherwise vpnGateMaxNodes.
+func (s clientSettings) vpnGateMaxNodes() int {
+	if s.ExitModules.VPNGate.MaxNodes > 0 {
+		return s.ExitModules.VPNGate.MaxNodes
+	}
+	return vpnGateMaxNodes
+}
+
+// vpnGateFailCooldown resolves how long a failed relay stays out of the
+// candidate list: the configured minutes when set, otherwise vpnGateFailTTL.
+func (s clientSettings) vpnGateFailCooldown() time.Duration {
+	if s.ExitModules.VPNGate.FailCooldownMinutes > 0 {
+		return time.Duration(s.ExitModules.VPNGate.FailCooldownMinutes) * time.Minute
+	}
+	return vpnGateFailTTL
 }
 
 // domainDirectList / domainProxyList are the two domain suffix lists.

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -103,16 +104,42 @@ func isReadableFile(p string) bool { return isExecutableFile(p) }
 
 // resolvePsiphonClientConfig locates the official client config Psiphon needs
 // (SponsorId, PropagationChannelId, the server-list URLs and their signature
-// keys). V1 has no flag for it. Resolution order: PSIPHON_CONFIG env >
-// <coreDir>/client.config > <coreDir>/psiphon.config. A missing file is a hard
-// error, not a silent fallback: a Psiphon started without these credentials
-// discovers zero servers and can never establish a tunnel.
+// keys). V1 has no flag for it. The module settings choose the source:
+// "custom" reads the user's ConfigPath, "core" forces the core dir file, and
+// "auto" (the default, and the only behaviour before the module settings
+// existed) resolves as PSIPHON_CONFIG env > <coreDir>/client.config >
+// <coreDir>/psiphon.config. A missing file is a hard error, not a silent
+// fallback: a Psiphon started without these credentials discovers zero
+// servers and can never establish a tunnel.
 func resolvePsiphonClientConfig(cDir string) (string, error) {
-	if p := os.Getenv("PSIPHON_CONFIG"); p != "" {
+	cfg := loadSettings().ExitModules.Psiphon
+	return resolvePsiphonClientConfigFor(cDir, cfg.ConfigSource, cfg.ConfigPath)
+}
+
+// resolvePsiphonClientConfigFor is resolvePsiphonClientConfig with the
+// source spelled out, so tests and the module page can ask about a source
+// without writing a settings file first.
+func resolvePsiphonClientConfigFor(cDir, source, customPath string) (string, error) {
+	switch source {
+	case "custom":
+		p := strings.TrimSpace(customPath)
+		if p == "" {
+			return "", fmt.Errorf("psiphon: 已选择自定义 client.config 来源但未填写路径")
+		}
 		if isReadableFile(p) {
 			return p, nil
 		}
-		return "", fmt.Errorf("psiphon: PSIPHON_CONFIG %s 不可读", p)
+		return "", fmt.Errorf("psiphon: 自定义 client.config %s 不可读", p)
+	case "core":
+		// Only the core dir counts; the env override is skipped on purpose,
+		// because choosing this source means "the shipped file, exactly".
+	default: // "auto" and anything normalize did not recognise
+		if p := os.Getenv("PSIPHON_CONFIG"); p != "" {
+			if isReadableFile(p) {
+				return p, nil
+			}
+			return "", fmt.Errorf("psiphon: PSIPHON_CONFIG %s 不可读", p)
+		}
 	}
 	for _, n := range []string{"client.config", "psiphon.config"} {
 		p := filepath.Join(cDir, n)
@@ -725,4 +752,203 @@ func (p *Psiphon) State() psiphonState {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.state
+}
+
+// ---- exit module: per-region latency results ----
+
+const psiphonLatencyName = "psiphon-latency.json"
+
+// psiphonLatencyResult is one region's measured probe outcome. Psiphon
+// exposes no node list, so this is the finest granularity a latency test
+// can honestly report: how long this region's tunnel took to establish and
+// how fast one real request through it answered, at the time it ran.
+type psiphonLatencyResult struct {
+	Region   string    `json:"region"`
+	TunnelMS int64     `json:"tunnel_ms"`
+	RTTMS    int64     `json:"rtt_ms"`
+	EgressIP string    `json:"egress_ip,omitempty"`
+	At       time.Time `json:"at"`
+	Err      string    `json:"err,omitempty"`
+}
+
+type psiphonLatencyFile struct {
+	Results []psiphonLatencyResult `json:"results"`
+}
+
+func psiphonLatencyPath() string {
+	dir, err := appDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, psiphonLatencyName)
+}
+
+// loadPsiphonLatencies reads the per-region results, keyed by region code.
+// Nil when absent or corrupt: "never measured".
+func loadPsiphonLatencies() map[string]psiphonLatencyResult {
+	p := psiphonLatencyPath()
+	if p == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	var f psiphonLatencyFile
+	if json.Unmarshal(raw, &f) != nil {
+		return nil
+	}
+	out := make(map[string]psiphonLatencyResult, len(f.Results))
+	for _, r := range f.Results {
+		out[r.Region] = r
+	}
+	return out
+}
+
+// savePsiphonLatency records (or replaces) one region's result. Best
+// effort, like savePsiphonRegions: a failed write must never disturb the
+// probe or connect path. The file is replaced atomically because the GUI
+// reads it while a probe may be writing.
+func savePsiphonLatency(r psiphonLatencyResult) {
+	p := psiphonLatencyPath()
+	if p == "" || r.Region == "" {
+		return
+	}
+	m := loadPsiphonLatencies()
+	if m == nil {
+		m = map[string]psiphonLatencyResult{}
+	}
+	m[r.Region] = r
+	list := make([]psiphonLatencyResult, 0, len(m))
+	for _, v := range m {
+		list = append(list, v)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Region < list[j].Region })
+	raw, err := json.MarshalIndent(psiphonLatencyFile{Results: list}, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := p + ".tmp"
+	if os.WriteFile(tmp, raw, 0o600) != nil {
+		return
+	}
+	if os.Rename(tmp, p) != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+// sortPsiphonLatencyResults orders results for display: successful probes
+// first by probe RTT, then failures by region code.
+func sortPsiphonLatencyResults(rs []psiphonLatencyResult) {
+	sort.SliceStable(rs, func(i, j int) bool {
+		a, b := rs[i], rs[j]
+		aOK, bOK := a.Err == "", b.Err == ""
+		if aOK != bOK {
+			return aOK
+		}
+		if aOK && a.RTTMS != b.RTTMS {
+			return a.RTTMS < b.RTTMS
+		}
+		return a.Region < b.Region
+	})
+}
+
+// bestPsiphonRegion returns the region with the lowest measured probe RTT,
+// for the module's "best" region policy. Empty when nothing has measured
+// successfully yet, which callers read as "no preference".
+func bestPsiphonRegion(m map[string]psiphonLatencyResult) string {
+	best := ""
+	var bestRTT int64
+	for cc, r := range m {
+		if r.Err != "" || r.RTTMS <= 0 {
+			continue
+		}
+		if best == "" || r.RTTMS < bestRTT {
+			best, bestRTT = cc, r.RTTMS
+		}
+	}
+	return best
+}
+
+// probePsiphonRegion measures one region end to end: it starts a throwaway
+// sidecar with its own data dir (never the live session's), times
+// WaitForTunnel, then times one HTTPS request through the sidecar's local
+// SOCKS port and records the egress IP it reports. The probe dials direct
+// (no WARP underlay), so on a network where Psiphon only works riding the
+// underlay a failure here means "not measurable this way", not "the region
+// is dead"; the GUI refuses to probe while a session is connected for the
+// same reason. The result is saved either way, with Err set on failure.
+func probePsiphonRegion(ctx context.Context, region string) psiphonLatencyResult {
+	region = strings.ToUpper(strings.TrimSpace(region))
+	res := psiphonLatencyResult{Region: region, At: time.Now()}
+	defer func() { savePsiphonLatency(res) }()
+	timeout := loadSettings().ExitModules.Psiphon.TunnelTimeoutSeconds
+	if timeout <= 0 {
+		timeout = 45
+	}
+	cDir, err := coreDir()
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	exe, err := resolvePsiphonExe(options{}, cDir)
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	baseConfig, err := resolvePsiphonClientConfig(cDir)
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	port, err := pickFreePort()
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	p := &Psiphon{}
+	start := time.Now()
+	err = p.Start(ctx, psiphonLaunch{
+		ExePath:        exe,
+		DataDir:        filepath.Join(cDir, "psiphon-data-probe"),
+		BaseConfigPath: baseConfig,
+		SocksPort:      port,
+		EgressRegion:   region,
+	})
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	defer p.Stop()
+	if err := p.WaitForTunnel(ctx, time.Duration(timeout)*time.Second); err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	res.TunnelMS = time.Since(start).Milliseconds()
+
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	client := &http.Client{Transport: &http.Transport{
+		DialContext: func(c context.Context, _, addr string) (net.Conn, error) {
+			return socks5Dial(c, port, addr, 15*time.Second)
+		},
+	}}
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, "https://api.ipify.org", nil)
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	rttStart := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+	res.RTTMS = time.Since(rttStart).Milliseconds()
+	if ip := strings.TrimSpace(string(body)); net.ParseIP(ip) != nil {
+		res.EgressIP = ip
+	}
+	return res
 }
