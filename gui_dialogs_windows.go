@@ -540,9 +540,15 @@ func orEmpty(s, fallback string) string {
 
 // shortVersion is what the header and the about card call this build. A local,
 // untagged build reports "dev", which would otherwise render as "vdev".
+// Only a real semver earns the "v" prefix: a CI branch build carries
+// "dev-<sha>", which is shown as-is rather than as "vdev-<sha>".
 func shortVersion() string {
-	if v := resolveVersion(); v != "dev" {
+	v := resolveVersion()
+	if _, ok := parseSemver(v); ok {
 		return "v" + v
 	}
-	return tr("开发版")
+	if v == "dev" {
+		return tr("开发版")
+	}
+	return v
 }

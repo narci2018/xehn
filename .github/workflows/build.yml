@@ -121,7 +121,7 @@ jobs:
             throw "未找到 pack.ps1，请确认仓库根目录存在打包脚本"
           }
           Get-ChildItem .
-          & ".\pack.ps1"
+          & ".\pack.ps1" -Version "${{ steps.ver.outputs.version }}"
           Write-Host "=== after pack.ps1, listing current dir ==="
           Get-ChildItem . -Filter *.zip
 

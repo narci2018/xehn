@@ -71,7 +71,10 @@ func versionWithBuild() string {
 
 func resolveVersion() string {
 	if version != "dev" {
-		return version
+		// pack.ps1 is fed the release tag verbatim ("v1.1.37"), while every
+		// consumer here compares bare numbers: canonicalise once so the GUI
+		// never shows "vv1.1.37" and the update check compares like with like.
+		return strings.TrimPrefix(version, "v")
 	}
 	// "go install ...@latest" embeds the module version; a plain "go build" gives "(devel)".
 	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
