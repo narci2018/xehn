@@ -1536,17 +1536,21 @@ func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
 	return nodes, "WARP 隧道", nil
 }
 
-// classifyVPNGatePool runs the two-source IP classification. proxyClient is
-// non-nil when the pool itself was fetched through the local proxy.
+// classifyVPNGatePool runs the two-source IP classification through the
+// same tunnel route that fetched the pool. A nil client means "no tunnel
+// route available" and the classification is skipped: the labels are
+// best-effort decoration, and decorating them is not worth a direct
+// connection the user's network cannot make anyway. (Pools fetched over
+// the WARP netstack are already classified inside the fetch, over the
+// stack's own HTTP client.)
 func (u *natUI) classifyVPNGatePool(nodes []vpnGateNode, proxyClient *http.Client) {
-	u.sync(func() { u.m.vpnPoolNote = tr("正在识别家宽/机房节点…") })
-	client := proxyClient
-	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+	if proxyClient == nil {
+		return
 	}
+	u.sync(func() { u.m.vpnPoolNote = tr("正在识别家宽/机房节点…") })
 	enrichCtx, cancel := context.WithTimeout(u.ctx, 25*time.Second)
 	defer cancel()
-	_, _ = enrichVPNGateClasses(enrichCtx, client, nodes)
+	_, _ = enrichVPNGateClasses(enrichCtx, proxyClient, nodes)
 }
 
 // fetchVPNGatePoolViaWARP builds a throwaway tunnel on the protocol the user
