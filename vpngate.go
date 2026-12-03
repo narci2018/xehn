@@ -680,7 +680,9 @@ func saveVPNGateUnderlay(endpoint string) {
 func vpnGateNodesFor(ctx context.Context, results []cachedEndpoint, run protoRun, force bool) ([]vpnGateNode, error) {
 	// The module settings decide how long the cache stays fresh and which
 	// fetch channels run in which order; zero values keep the shipped
-	// behaviour (3-hour TTL, direct then WARP then cache).
+	// behaviour (3-hour TTL, WARP then cache). There is no direct channel:
+	// the API is unreachable from the user's network without the underlay,
+	// and exitFetchOrder no longer resolves one.
 	cfg := loadSettings()
 	nodes, at := loadVPNGateCache()
 	if !force && len(nodes) > 0 && time.Since(at) < cfg.vpnGateCacheTTL() {
@@ -693,23 +695,6 @@ func vpnGateNodesFor(ctx context.Context, results []cachedEndpoint, run protoRun
 			break
 		}
 		switch step {
-		case "direct":
-			raw, derr := fetchVPNGateDirect(ctx)
-			if derr == nil {
-				fresh = parseVPNGateCSV(raw)
-				if len(fresh) > 0 {
-					// Classify before the latency probe so the connect ordering knows
-					// which relays are residential. Enrichment failure is non-fatal.
-					enrichCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-					_, _ = enrichVPNGateClasses(enrichCtx, &http.Client{Timeout: 15 * time.Second}, fresh)
-					cancel()
-				} else {
-					derr = fmt.Errorf("VPN Gate 节点列表为空")
-				}
-			}
-			if derr != nil {
-				err = derr
-			}
 		case "warp":
 			if len(results) > 0 {
 				stageMsg("VPN Gate 直连不可用，经 WARP 底座获取节点列表…")
@@ -783,12 +768,10 @@ func fetchVPNGateFromSources(ctx context.Context, client *http.Client) ([]byte, 
 	return nil, lastErr
 }
 
-// fetchVPNGateDirect is the ordinary HTTPS fetch. It is tried first because it
-// is cheap when the network allows it; the WARP fallback exists for networks
-// that block the API outright (mainland China is the normal case here).
-func fetchVPNGateDirect(ctx context.Context) ([]byte, error) {
-	return fetchVPNGateFromSources(ctx, nil)
-}
+// (There is deliberately no direct fetch variant: from the user's network
+// the API only answers through a tunnel, so every caller passes a client
+// bound to one — the running core's mixed port, or a throwaway WARP
+// netstack via fetchVPNGateOverStack.)
 
 // fetchVPNGateViaProxy asks the API through the running core's mixed port. The
 // GUI uses it to refresh the country list once a session exists: on networks
@@ -1155,9 +1138,9 @@ func vpnGateCandidates(ctx context.Context, nodes []vpnGateNode, region, pin str
 		targetCls = pinNode.classKey()
 	}
 
-	// Probe the head of the target country, chosen by class + API ping so the
-	// probe budget is spent on the blocks that would actually be tried first.
-	// A pinned node outside that head is probed too.
+	// Consider the head of the target country, chosen by class + API ping
+	// so the ordering work is spent on the blocks that would actually be
+	// tried first. A pinned node outside that head is considered too.
 	probePool := valid
 	if targetCC != "" {
 		var in []vpnGateNode
@@ -1190,7 +1173,15 @@ func vpnGateCandidates(ctx context.Context, nodes []vpnGateNode, region, pin str
 			probe = append(probe, *pinNode)
 		}
 	}
-	measureVPNGateLatency(ctx, probe)
+	// No fresh probe here: this ordering used to TCP-dial the relays
+	// directly, which on the user's network simply timed out for every
+	// node (and cost seconds per connect). The measurements that exist
+	// were all taken through the WARP underlay — at fetch time inside
+	// fetchVPNGateNodesViaWARP, or by the module page's batch test — and
+	// are persisted in the latency memory; attach those instead. Nodes
+	// without a measurement keep LatencyMS 0 and order by API ping, the
+	// fallback PingMS exists for.
+	probe = mergeVPNGateLatencies(probe, loadVPNGateLatencies())
 	lat := make(map[string]int64, len(probe))
 	for _, p := range probe {
 		if p.LatencyMS > 0 {
@@ -1675,14 +1666,9 @@ func probeVPNGateLatency(ctx context.Context, nodes []vpnGateNode, dial func(con
 	wg.Wait()
 }
 
-// measureVPNGateLatency probes over the host's own route (the direct-fetch and
-// cached-list cases).
-func measureVPNGateLatency(ctx context.Context, nodes []vpnGateNode) {
-	probeVPNGateLatency(ctx, nodes, func(c context.Context, addr string) (net.Conn, error) {
-		var d net.Dialer
-		return d.DialContext(c, "tcp", addr)
-	})
-}
+// (There is deliberately no direct-route variant of the latency probe:
+// from the user's network a direct dial to a relay only ever times out.
+// Every measurement goes through an underlay dialer — see underlay.go.)
 
 // sortVPNGateNodesByLatency is the picker's order: the residential block before
 // the datacenter fleet, then this client's own measured throughput (fast,
@@ -1939,15 +1925,18 @@ func sortVPNGateLatencyResults(rs []vpnGateLatencyResult) {
 	})
 }
 
-// measureVPNGateLatencies is the module page's batch light test: one TCP
-// dial per TCP-profiled node over the host's own route (the existing
-// probeVPNGateLatency), recorded into the latency memory. It proves only
-// that the relay's port answers; the OpenVPN handshake probe
-// (probe_openvpn.go) remains the admission test before a connect. Results
-// are returned sorted, reachable first.
-func measureVPNGateLatencies(ctx context.Context, nodes []vpnGateNode) []vpnGateLatencyResult {
+// measureVPNGateLatenciesWithDial is the module page's batch light test:
+// one TCP dial per TCP-profiled node through the given dialer, recorded
+// into the latency memory. The dialer is always an underlay route — the
+// live session's core or a throwaway WARP netstack (see underlay.go): a
+// direct dial is unreachable from the user's network and would report
+// every relay dead. It proves only that the relay's port answers through
+// the tunnel; the OpenVPN handshake probe (probe_openvpn.go) remains the
+// admission test before a connect. Results are returned sorted,
+// reachable first.
+func measureVPNGateLatenciesWithDial(ctx context.Context, nodes []vpnGateNode, dial func(context.Context, string) (net.Conn, error)) []vpnGateLatencyResult {
 	cp := append([]vpnGateNode(nil), nodes...)
-	measureVPNGateLatency(ctx, cp)
+	probeVPNGateLatency(ctx, cp, dial)
 	entries := loadVPNGateLatencies()
 	if entries == nil {
 		entries = map[string]vpnGateLatencyEntry{}

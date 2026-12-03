@@ -213,14 +213,17 @@ type exitSource struct {
 // vpnGateExitSettings is the VPNGate module's fetch strategy. Zero values
 // keep the shipped defaults: the single official API source, a 3-hour cache
 // (vpnGateCacheTTL), a 6-second fetch timeout (vpnGateFetchTimeout), the
-// direct then WARP then cache order, the vpnGateMaxNodes pool cap and the
-// 10-minute failure cooldown (vpnGateFailTTL).
+// WARP then cache order, the vpnGateMaxNodes pool cap and the 10-minute
+// failure cooldown (vpnGateFailTTL).
 type vpnGateExitSettings struct {
 	Sources             []exitSource `json:"sources,omitempty"`
 	CacheTTLMinutes     int          `json:"cache_ttl_minutes,omitempty"`
 	FetchTimeoutSeconds int          `json:"fetch_timeout_seconds,omitempty"`
-	// FetchOrder lists the fetch channels to try, in order: "direct",
-	// "warp" and "cache" (serve the on-disk list even when stale).
+	// FetchOrder lists the fetch channels to try, in order: "warp" (over
+	// the WARP underlay) and "cache" (serve the on-disk list even when
+	// stale). "direct" is not a channel: the API is unreachable directly
+	// from the user's network, and normalize drops the spelling wherever
+	// an older build wrote it.
 	FetchOrder []string `json:"fetch_order,omitempty"`
 	MaxNodes   int      `json:"max_nodes,omitempty"`
 	// RegionFilter is an ISO alpha-2 hint for the module page's list and
@@ -412,6 +415,24 @@ func (s *clientSettings) normalize() {
 	if len(s.CustomProxies) > 512 {
 		s.CustomProxies = s.CustomProxies[:512]
 	}
+	// A simple (standalone) entry that cannot dial is not an entry: a
+	// hand-edited file with a bad type, no server or no port would render
+	// an outbound mihomo rejects, so the entry is dropped here instead of
+	// breaking every subscription-mode config that shares the list.
+	{
+		proxies := s.CustomProxies[:0]
+		for _, p := range s.CustomProxies {
+			if p.Simple {
+				if (p.Type != "http" && p.Type != "socks5") ||
+					fieldString(p.Fields["server"]) == "" ||
+					proxyFieldInt(p.Fields["port"]) <= 0 {
+					continue
+				}
+			}
+			proxies = append(proxies, p)
+		}
+		s.CustomProxies = proxies
+	}
 	switch s.Theme {
 	case themeLight, themeDark, themeAuto:
 	default:
@@ -579,7 +600,7 @@ func (s *clientSettings) normalizeExitModules() {
 	for _, step := range em.VPNGate.FetchOrder {
 		step = strings.ToLower(strings.TrimSpace(step))
 		switch step {
-		case "direct", "warp", "cache":
+		case "warp", "cache":
 			if !seenStep[step] {
 				seenStep[step] = true
 				order = append(order, step)
@@ -652,12 +673,23 @@ func (s clientSettings) enabledExitSources() []exitSource {
 }
 
 // exitFetchOrder returns the configured fetch channel order, or the shipped
-// direct then WARP then cache order when none is configured.
+// WARP then cache order when none is configured. "direct" is filtered out
+// wherever it appears — including orders written by older builds: from the
+// user's network the VPNGate API is unreachable directly, and the module's
+// traffic must ride the WARP underlay, so a stored "direct" step is a
+// legacy spelling, not a channel. The stale cache stays as the last resort
+// (it is local data, not a network route).
 func (s clientSettings) exitFetchOrder() []string {
-	if len(s.ExitModules.VPNGate.FetchOrder) > 0 {
-		return append([]string(nil), s.ExitModules.VPNGate.FetchOrder...)
+	var out []string
+	for _, step := range s.ExitModules.VPNGate.FetchOrder {
+		if step == "warp" || step == "cache" {
+			out = append(out, step)
+		}
 	}
-	return []string{"direct", "warp", "cache"}
+	if len(out) == 0 {
+		return []string{"warp", "cache"}
+	}
+	return out
 }
 
 // vpnGateCacheTTL resolves the module's cache lifetime: the configured

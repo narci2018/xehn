@@ -1469,20 +1469,17 @@ func (u *natUI) loadVPNGateCacheOnly() {
 // It deliberately does NOT measure latency: a refresh is a pure list fetch.
 // The only latency/speed numbers shown are real OpenVPN handshake + download
 // results produced by the manual 延迟测试 button.
+//
+// Every route rides a tunnel: the API is unreachable directly from the
+// user's network, so there is no direct attempt at all. A live session's
+// core is tried first (the tunnel is already verified), then the mode's
+// own underlay — the subscription front node in subscription mode, a
+// throwaway WARP netstack otherwise. All routes failing is an error, not
+// a reason to dial direct.
 func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
-	directErr := error(nil)
-	if raw, err := fetchVPNGateDirect(u.ctx); err == nil {
-		if nodes := parseVPNGateCSV(raw); len(nodes) > 0 {
-			u.classifyVPNGatePool(nodes, nil)
-			sortVPNGateNodesByLatency(nodes)
-			return nodes, "直连", nil
-		}
-		directErr = fmt.Errorf("VPN Gate 返回的列表为空")
-	} else {
-		directErr = err
-	}
+	emptyErr := fmt.Errorf("VPN Gate 返回的列表为空")
 
-	proxyErr := directErr
+	proxyErr := emptyErr
 	if st, lerr := loadState(); lerr == nil && st.Connected && st.MixedPort > 0 {
 		if raw, perr := fetchVPNGateViaProxy(u.ctx, st.MixedPort); perr == nil {
 			if nodes := parseVPNGateCSV(raw); len(nodes) > 0 {
@@ -1502,8 +1499,8 @@ func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
 	// with no way to refresh the exit pool at all ("无法拉取节点").
 	if u.m.set.ConnMode == "subscription" {
 		u.sync(func() {
-			u.m.vpnPoolNote = tr("直连不可用，正在经订阅节点获取节点…")
-			u.addLog(tr("直连不可用，正在经订阅节点获取节点…"), false)
+			u.m.vpnPoolNote = tr("正在经订阅节点获取节点…")
+			u.addLog(tr("正在经订阅节点获取节点…"), false)
 			u.invalidate()
 		})
 		var lastErr error
@@ -1525,11 +1522,11 @@ func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
 		if lastErr == nil {
 			lastErr = fmt.Errorf("没有可用于抓取的订阅节点")
 		}
-		return nil, "", fmt.Errorf("%s；订阅节点: %s", vpnShortErr(directErr), vpnShortErr(lastErr))
+		return nil, "", fmt.Errorf("%s；订阅节点: %s", vpnShortErr(emptyErr), vpnShortErr(lastErr))
 	}
 	u.sync(func() {
-		u.m.vpnPoolNote = tr("直连不可用，正在经 WARP 获取节点…")
-		u.addLog(tr("直连不可用，正在经 WARP 获取节点…"), false)
+		u.m.vpnPoolNote = tr("正在经 WARP 获取节点…")
+		u.addLog(tr("正在经 WARP 获取节点…"), false)
 		u.invalidate()
 	})
 	nodes, werr := u.fetchVPNGatePoolViaWARP()
@@ -1645,6 +1642,43 @@ func (u *natUI) fetchVPNGatePoolViaWARP() ([]vpnGateNode, error) {
 		}
 	}
 	return nil, ferr
+}
+
+// underlayAttempts prepares the WARP underlay attempts the exit modules'
+// own latency tests and probes run over (see underlay.go): the account
+// first, then each protocol in underlayProtoOrder with its cached scan
+// endpoints. When no protocol has a scan cache, the most trusted protocol
+// gets one scan — the same 1-2 minute cost the pool fetch already pays.
+// No attempts is an error the caller reports, never a reason to go direct.
+func (u *natUI) underlayAttempts() ([]underlayAttempt, string, error) {
+	protos := underlayProtoOrder(u.m.proto)
+	opts := defaultConnectOptions(protos[0], false, false)
+	if err := ensureAccount(u.ctx, opts); err != nil {
+		return nil, "", err
+	}
+	var attempts []underlayAttempt
+	for _, p := range protos {
+		if cs, ok := cachedScanFor(p, scanFamilyV6()); ok && len(cs.Results) > 0 {
+			attempts = append(attempts, underlayAttempt{Run: mustParseProto(p), Results: cs.Results})
+		}
+	}
+	if len(attempts) == 0 {
+		fresh, _, err := runCachedScan(u.ctx, opts)
+		if err != nil {
+			return nil, "", err
+		}
+		if len(fresh) > 0 {
+			attempts = append(attempts, underlayAttempt{Run: mustParseProto(protos[0]), Results: fresh})
+		}
+	}
+	if len(attempts) == 0 {
+		return nil, "", fmt.Errorf("没有可用的 WARP 扫描端点")
+	}
+	prefer := u.m.pin
+	if st, err := loadState(); err == nil && st.Endpoint != "" && prefer == "" {
+		prefer = st.Endpoint
+	}
+	return attempts, prefer, nil
 }
 
 // protoOK reports whether the installed core parses this protocol's config.
@@ -2042,6 +2076,20 @@ func (u *natUI) action(id string) {
 		u.exitEditPsiphonPolicy()
 	case id == "exit:psilat":
 		u.exitPsiphonLatency()
+	case id == "exit:simpleedit":
+		u.exitEditSimpleProxies()
+	case id == "exit:simplelat":
+		u.exitSimpleLatency()
+	case id == "exit:airportedit":
+		u.exitAirportEdit()
+	case id == "exit:airportdel":
+		u.exitAirportDelete()
+	case id == "exit:airportlat":
+		u.exitAirportLatency()
+	case strings.HasPrefix(id, "airportsub:"):
+		u.switchSubscription(strings.TrimPrefix(id, "airportsub:"))
+	case strings.HasPrefix(id, "pickexitnode:"):
+		u.pickExitNode(strings.TrimPrefix(id, "pickexitnode:"))
 	case strings.HasPrefix(id, "connmode:"):
 		mode := strings.TrimPrefix(id, "connmode:")
 		m.dropOpen = ""

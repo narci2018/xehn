@@ -97,7 +97,9 @@ func vpnGatePolicyText(cfg vpnGateExitSettings, order []string) string {
 
 // parseVPNGatePolicyText parses the editor text back into a settings value.
 // Keys: ttl (cache minutes), timeout (fetch seconds), order (comma list of
-// direct/warp/cache), max (pool cap), region (alpha-2 or empty), cooldown
+// warp/cache — "direct" is accepted for old texts but dropped by
+// normalize: fetching rides the WARP underlay), max (pool cap), region
+// (alpha-2 or empty), cooldown
 // (failure minutes). Zero means "shipped default" for every numeric key.
 func parseVPNGatePolicyText(text string) (vpnGateExitSettings, error) {
 	fields, err := policyFields(text)
@@ -140,6 +142,88 @@ func parseVPNGatePolicyText(text string) (vpnGateExitSettings, error) {
 			v = ""
 		}
 		out.RegionFilter = v
+	}
+	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// Simple proxy editor (简单代理出口)
+// ---------------------------------------------------------------------------
+
+// simpleProxiesText renders the standalone proxy list for the editor: one
+// entry per line as "名称 | 类型 | 服务器 | 端口 | 用户名 | 密码", with
+// the credential fields omitted when empty.
+func simpleProxiesText(proxies []ProxySpec) string {
+	var b strings.Builder
+	for _, p := range proxies {
+		parts := []string{
+			p.Name, p.Type,
+			fieldString(p.Fields["server"]),
+			strconv.Itoa(proxyFieldInt(p.Fields["port"])),
+			fieldString(p.Fields["username"]),
+			fieldString(p.Fields["password"]),
+		}
+		for len(parts) > 4 && parts[len(parts)-1] == "" {
+			parts = parts[:len(parts)-1]
+		}
+		b.WriteString(strings.Join(parts, " | "))
+		b.WriteString("\n")
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// parseSimpleProxiesText is the inverse of simpleProxiesText. Types are
+// http and socks5 ("socks" is accepted and stored as socks5, the spelling
+// mihomo renders). Names must be unique within the text — proxy names are
+// global in the rendered config. An empty text is an empty list (the user
+// deleted every entry), which the caller saves like any other edit.
+func parseSimpleProxiesText(text string) ([]ProxySpec, error) {
+	var out []ProxySpec
+	seen := map[string]bool{}
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "|")
+		for i := range parts {
+			parts[i] = strings.TrimSpace(parts[i])
+		}
+		if len(parts) < 4 {
+			return nil, fmt.Errorf("每行需为「名称 | 类型 | 服务器 | 端口」，得到 %q", line)
+		}
+		name, typ, server, portText := parts[0], strings.ToLower(parts[1]), parts[2], parts[3]
+		if name == "" {
+			return nil, fmt.Errorf("代理名称不能为空: %q", line)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("代理名称重复: %q", name)
+		}
+		seen[name] = true
+		if typ == "socks" {
+			typ = "socks5"
+		}
+		if typ != "http" && typ != "socks5" {
+			return nil, fmt.Errorf("类型 %q 不支持（可用: http / socks5）", parts[1])
+		}
+		if server == "" {
+			return nil, fmt.Errorf("服务器不能为空: %q", line)
+		}
+		port, err := strconv.Atoi(portText)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("端口 %q 无效（1-65535）", portText)
+		}
+		fields := map[string]any{"server": server, "port": port}
+		if len(parts) > 4 && parts[4] != "" {
+			fields["username"] = parts[4]
+		}
+		if len(parts) > 5 && parts[5] != "" {
+			fields["password"] = parts[5]
+		}
+		out = append(out, ProxySpec{Name: name, Type: typ, Fields: fields, Simple: true})
+	}
+	if len(out) > 128 {
+		return nil, fmt.Errorf("简单代理最多 128 个")
 	}
 	return out, nil
 }

@@ -870,15 +870,39 @@ func bestPsiphonRegion(m map[string]psiphonLatencyResult) string {
 	return best
 }
 
-// probePsiphonRegion measures one region end to end: it starts a throwaway
-// sidecar with its own data dir (never the live session's), times
-// WaitForTunnel, then times one HTTPS request through the sidecar's local
-// SOCKS port and records the egress IP it reports. The probe dials direct
-// (no WARP underlay), so on a network where Psiphon only works riding the
-// underlay a failure here means "not measurable this way", not "the region
-// is dead"; the GUI refuses to probe while a session is connected for the
-// same reason. The result is saved either way, with Err set on failure.
-func probePsiphonRegion(ctx context.Context, region string) psiphonLatencyResult {
+// probePsiphonRegion measures one region end to end over the WARP
+// underlay: the throwaway sidecar's own dials go through a loopback
+// SOCKS relay backed by a throwaway WARP netstack (withUnderlaySOCKS),
+// exactly the shape the connect pipeline gives the live sidecar (its
+// Upstream is the core's underlay SOCKS inbound). A direct probe is
+// meaningless on the user's network — Psiphon only works riding the
+// underlay there — so when no underlay can be established the result is
+// an honest error, never a direct attempt. The GUI refuses to probe
+// while a session is connected, so a probe never disturbs a live tunnel.
+// The result is saved either way, with Err set on failure.
+func probePsiphonRegion(ctx context.Context, region string, attempts []underlayAttempt, prefer string) psiphonLatencyResult {
+	region = strings.ToUpper(strings.TrimSpace(region))
+	res := psiphonLatencyResult{Region: region, At: time.Now()}
+	err := withUnderlaySOCKS(ctx, attempts, prefer, func(socksAddr string) error {
+		res = probePsiphonRegionWithUpstream(ctx, region, "socks5://"+socksAddr)
+		if res.Err != "" {
+			return fmt.Errorf("%s", res.Err)
+		}
+		return nil
+	})
+	if err != nil && res.Err == "" {
+		res.Err = "WARP 底座不可用: " + err.Error()
+		res.At = time.Now()
+	}
+	savePsiphonLatency(res)
+	return res
+}
+
+// probePsiphonRegionWithUpstream is the probe body: it starts a throwaway
+// sidecar with its own data dir (never the live session's) and the given
+// upstream, times WaitForTunnel, then times one HTTPS request through the
+// sidecar's local SOCKS port and records the egress IP it reports.
+func probePsiphonRegionWithUpstream(ctx context.Context, region string, upstream string) psiphonLatencyResult {
 	region = strings.ToUpper(strings.TrimSpace(region))
 	res := psiphonLatencyResult{Region: region, At: time.Now()}
 	defer func() { savePsiphonLatency(res) }()
@@ -912,6 +936,7 @@ func probePsiphonRegion(ctx context.Context, region string) psiphonLatencyResult
 		ExePath:        exe,
 		DataDir:        filepath.Join(cDir, "psiphon-data-probe"),
 		BaseConfigPath: baseConfig,
+		Upstream:       upstream,
 		SocksPort:      port,
 		EgressRegion:   region,
 	})

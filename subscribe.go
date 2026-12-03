@@ -70,6 +70,13 @@ type ProxySpec struct {
 	// Empty means a legacy/orphan node imported before subscriptions had
 	// identities; those show under "全部" and the ungrouped bucket.
 	SubID string `json:"sub_id,omitempty"`
+	// Simple marks a standalone proxy the user typed into the Mode page's
+	// 简单代理出口 module: an HTTP or SOCKS5 entry with no subscription
+	// behind it. It lives in the same CustomProxies list (so the existing
+	// subscription connect pipeline and delay test carry it unchanged);
+	// the flag is what that module's view filters on, since an empty SubID
+	// alone cannot tell a standalone entry from a legacy orphan node.
+	Simple bool `json:"simple,omitempty"`
 }
 
 // SubSource is one remembered subscription: a stable identity plus the display

@@ -29,7 +29,7 @@ func (u *natUI) paintNodes(c *walk.Canvas) {
 	// WARP/subscription stays the default view, Psiphon and VPNGate open
 	// their management modules in the same body area.
 	u.paintExitTabs(c, x, y, w)
-	if u.m.exitView == "psiphon" || u.m.exitView == "vpngate" {
+	if u.m.exitView != "" {
 		u.paintExitModule(c, x, y+40, w)
 		return
 	}
@@ -842,6 +842,16 @@ func (u *natUI) testSubscriptionDelays() {
 		u.addLog(tr("订阅模式下还没有节点，请用上方按钮导入"), true)
 		return
 	}
+	u.runProxyDelayTest(proxies)
+}
+
+// runProxyDelayTest is the shared latency pass over one explicit set of
+// proxies — the WARP / 订阅 view's in-view set, one airport subscription's
+// nodes, or the simple-proxy module's standalone entries. Callers own the
+// busy flag and the empty-set message; results are written back by name
+// into the full CustomProxies, so a scoped test never disturbs the nodes
+// outside its set.
+func (u *natUI) runProxyDelayTest(proxies []ProxySpec) {
 	// Mark every target as "测试中" so the list animates from 未检测 through a
 	// spinner to the measured value. Cleared when the results land.
 	u.m.subTesting = make(map[string]bool, len(proxies))

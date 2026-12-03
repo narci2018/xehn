@@ -32,8 +32,8 @@ func TestExitModulesDefaultsKeepShippedBehaviour(t *testing.T) {
 		t.Errorf("default sources = %+v, want the single official source", srcs)
 	}
 	order := s.exitFetchOrder()
-	if len(order) != 3 || order[0] != "direct" || order[1] != "warp" || order[2] != "cache" {
-		t.Errorf("default fetch order = %v, want [direct warp cache]", order)
+	if len(order) != 2 || order[0] != "warp" || order[1] != "cache" {
+		t.Errorf("default fetch order = %v, want [warp cache] (no direct channel)", order)
 	}
 	if s.ExitModules.Psiphon.ConfigSource != "auto" || s.ExitModules.Psiphon.RegionPolicy != "auto" {
 		t.Errorf("psiphon defaults = %q/%q, want auto/auto",
@@ -93,8 +93,8 @@ func TestExitModulesNormalizeClamps(t *testing.T) {
 		t.Errorf("over-range values must clamp, got timeout=%d max=%d",
 			em.VPNGate.FetchTimeoutSeconds, em.VPNGate.MaxNodes)
 	}
-	if order := s.exitFetchOrder(); len(order) != 2 || order[0] != "warp" || order[1] != "direct" {
-		t.Errorf("fetch order = %v, want [warp direct] after dropping bogus/dup", order)
+	if order := s.exitFetchOrder(); len(order) != 1 || order[0] != "warp" {
+		t.Errorf("fetch order = %v, want [warp] after dropping bogus/dup/direct", order)
 	}
 	if em.VPNGate.RegionFilter != "" {
 		t.Errorf("region filter = %q, want empty for a non alpha-2 value", em.VPNGate.RegionFilter)
