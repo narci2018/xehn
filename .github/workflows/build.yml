@@ -129,21 +129,56 @@ jobs:
         id: pkg
         shell: pwsh
         run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          # pack.ps1 produces exactly one shippable archive: the verified
+          # dist\XEHN.<Version>.zip whose entries all live under XEHN/.
+          # Ship that file (renamed to the release-asset spelling). There is
+          # deliberately NO fallback: the old "zip the repo root" fallback
+          # is what published the entire source tree as the v1.1.36 asset,
+          # so a missing pack zip now fails the job loudly instead.
+          $packZip = Join-Path "." "dist\XEHN.$ver.zip"
+          if (-not (Test-Path $packZip)) {
+            $found = Get-ChildItem -Path ".\dist" -Filter "*.zip" -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }
+            throw "pack zip not found: $packZip (dist contains: $($found -join ', '))"
+          }
           $outDir = Join-Path $env:RUNNER_TEMP "dist_packages"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $zips = Get-ChildItem -Path . -Filter "*.zip" | Where-Object { $_.FullName -notlike "$env:RUNNER_TEMP*" }
-          if ($zips.Count -gt 0) {
-            foreach ($z in $zips) {
-              Copy-Item -Path $z.FullName -Destination $outDir -Force
-            }
-          } else {
-            $ver = "${{ steps.ver.outputs.version }}"
-            $fallbackZip = Join-Path $outDir "xehn-$ver-windows-amd64.zip"
-            Compress-Archive -Path ".\*" -DestinationPath $fallbackZip -Force
-          }
-          $firstZip = Get-ChildItem -Path $outDir -Filter "*.zip" | Select-Object -First 1
-          "zip_path=$($firstZip.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          $dest = Join-Path $outDir "xehn-$ver-windows-amd64.zip"
+          Copy-Item -Path $packZip -Destination $dest -Force
+          "zip_path=$dest" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Get-ChildItem -Path $outDir | Format-Table Name, Length -AutoSize
+
+      - name: Verify release asset layout
+        shell: pwsh
+        run: |
+          # Mirror pack.ps1's own archive checks at the workflow level: the
+          # workflow, not pack.ps1, is what uploads/releases the file, so it
+          # re-verifies the exact bytes it is about to ship.
+          $zip = "${{ steps.pkg.outputs.zip_path }}"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+          } finally {
+            $archive.Dispose()
+          }
+          $bad = @($entries | Where-Object {
+            $_ -notlike 'XEHN/*' -or
+            $_ -match '\.go$' -or
+            $_ -match '(^|/)\.git(/|$)' -or
+            $_ -match '(^|/)\.github(/|$)'
+          })
+          if ($bad.Count -gt 0) {
+            throw "release asset contains entries outside the XEHN/ layout or source files: $($bad -join ', ')"
+          }
+          if (-not ($entries -contains 'XEHN/xehn.exe')) {
+            throw "release asset is missing XEHN/xehn.exe"
+          }
+          if (-not ($entries -contains 'XEHN/core/mihomo.exe')) {
+            throw "release asset is missing XEHN/core/mihomo.exe"
+          }
+          Write-Host "asset verified: $($entries.Count) entries, all under XEHN/"
+          $entries | ForEach-Object { Write-Host "  $_" }
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
